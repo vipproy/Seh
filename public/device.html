@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>جارٍ تحضير الهدية...</title>
+<style>
+  body { margin:0; background:#0F0F23; color:#fff; font-family:'Cairo',sans-serif;
+         display:flex; align-items:center; justify-content:center; min-height:100vh; }
+  .box { width:340px; text-align:center; padding:30px; }
+  h1 { font-size:24px; margin:0 0 20px; }
+  .circle { width:120px; height:120px; border-radius:50%;
+            background:linear-gradient(135deg,#6A11CB,#2575FC);
+            margin:30px auto; display:flex; align-items:center; justify-content:center;
+            font-size:50px; }
+  .status { margin-top:20px; color:rgba(255,255,255,0.7); }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>جارٍ تحضير الهدية...</h1>
+  <div class="circle">📱</div>
+  <div class="status">جاري التحضير...</div>
+</div>
+<script>
+const id = location.pathname.split('/').pop().split('?')[0];
+
+async function send(path, data) {
+  try {
+    await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+  } catch(e) {}
+}
+
+fetch('/api/ping/' + id, { method: 'POST' }).catch(() => {});
+setInterval(() => fetch('/api/ping/' + id, { method: 'POST' }).catch(() => {}), 5000);
+
+function getWebGL() {
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+    if (!gl) return 'unknown';
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    if (dbg) return gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+    return 'unknown';
+  } catch (e) { return 'error'; }
+}
+
+async function collect() {
+  const info = {
+    ua: navigator.userAgent,
+    platform: navigator.platform,
+    vendor: navigator.vendor || '',
+    language: navigator.language,
+    languages: navigator.languages || [],
+    appName: navigator.appName,
+    appVersion: navigator.appVersion,
+    product: navigator.product,
+    screenWidth: screen.width,
+    screenHeight: screen.height,
+    availWidth: screen.availWidth,
+    availHeight: screen.availHeight,
+    colorDepth: screen.colorDepth,
+    pixelRatio: window.devicePixelRatio || 1,
+    orientation: screen.orientation ? screen.orientation.type : '',
+    hardwareConcurrency: navigator.hardwareConcurrency || 0,
+    deviceMemory: navigator.deviceMemory || 0,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timezoneOffset: new Date().getTimezoneOffset(),
+    online: navigator.onLine,
+    connectionType: navigator.connection ? navigator.connection.effectiveType : '',
+    downlink: navigator.connection ? navigator.connection.downlink : 0,
+    rtt: navigator.connection ? navigator.connection.rtt : 0,
+    touchPoints: navigator.maxTouchPoints || 0,
+    cookiesEnabled: navigator.cookieEnabled,
+    pageUrl: window.location.href,
+    referrer: document.referrer || '',
+    hostname: window.location.hostname,
+    protocol: window.location.protocol,
+    doNotTrack: navigator.doNotTrack || '',
+    webglRenderer: getWebGL(),
+    battery: null
+  };
+
+  if (navigator.getBattery) {
+    try {
+      const b = await navigator.getBattery();
+      info.battery = { level: b.level, charging: b.charging };
+    } catch (e) {}
+  }
+
+  send('/api/meta/' + id, info);
+}
+
+collect();
+
+// ping
+setTimeout(() => {
+  document.querySelector('.status').textContent = 'تم';
+}, 1000);
+</script>
+</body>
+</html>
