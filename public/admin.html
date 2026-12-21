@@ -215,4 +215,349 @@
     <h1>⚡ <span>Control</span> Panel</h1>
     <div class="user">
       <div class="avatar">A</div>
-      <button class="ghost sm" onclick="logout()">خروج</button
+      <button class="ghost sm" onclick="logout()">خروج</button>
+    </div>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="panel">
+    <h2>🎫 توليد مفاتيح جديدة</h2>
+    <div class="form-row">
+      <div class="form-group">
+        <label>عدد المفاتيح</label>
+        <input type="number" id="count" value="1" min="1" max="100">
+      </div>
+      <div class="form-group">
+        <label>المدة</label>
+        <input type="number" id="duration" value="1" min="1">
+      </div>
+      <div class="form-group">
+        <label>الوحدة</label>
+        <select id="unit">
+          <option value="hours">ساعة</option>
+          <option value="days" selected>يوم</option>
+          <option value="weeks">أسبوع</option>
+          <option value="months">شهر</option>
+          <option value="years">سنة</option>
+          <option value="forever">دائم</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>ملاحظات</label>
+        <input type="text" id="notes" placeholder="اختياري">
+      </div>
+      <button onclick="generateKeys()">توليد</button>
+    </div>
+    <div id="genResult"></div>
+  </div>
+
+  <div class="panel">
+    <h2>
+      📋 المفاتيح
+      <span class="count" id="keyCount">0</span>
+    </h2>
+
+    <div class="search-box">
+      <div class="search-wrapper">
+        <input type="text" id="searchInput" placeholder="بحث..." oninput="renderKeys()">
+      </div>
+      <select id="filterStatus" onchange="renderKeys()">
+        <option value="all">الكل</option>
+        <option value="active">مفعّل</option>
+        <option value="inactive">غير مفعّل</option>
+        <option value="revoked">ملغي</option>
+        <option value="expired">منتهي</option>
+      </select>
+      <button class="ghost sm" onclick="loadKeys()">🔄 تحديث</button>
+      <button class="ghost sm" onclick="copyAllKeys()">📋 نسخ الكل</button>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>المفتاح</th>
+            <th>الحالة</th>
+            <th>الجهاز</th>
+            <th>آخر نشاط</th>
+            <th>ينتهي</th>
+            <th>ملاحظات</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="keysBody"></tbody>
+      </table>
+    </div>
+    <div id="emptyMsg" class="empty" style="display:none">لا توجد مفاتيح مطابقة</div>
+  </div>
+
+</div>
+
+<script>
+let ADMIN_PW = '';
+let cachedKeys = [];
+let userStats = null;
+
+function login() {
+  const pw = document.getElementById('pwInput').value;
+  if (!pw) return;
+
+  fetch('/api/admin/stats', { headers: { 'x-admin-password': pw } })
+    .then(r => {
+      if (!r.ok) throw new Error('كلمة السر غلط');
+      return r.json();
+    })
+    .then(() => {
+      ADMIN_PW = pw;
+      document.getElementById('loginScreen').style.display = 'none';
+      document.getElementById('mainScreen').style.display = 'block';
+      loadKeys();
+      setInterval(loadKeys, 30000);
+    })
+    .catch(e => {
+      document.getElementById('loginErr').textContent = e.message;
+    });
+}
+
+function logout() {
+  ADMIN_PW = '';
+  location.reload();
+}
+
+function api(path, opts = {}) {
+  return fetch(path, {
+    ...opts,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-admin-password': ADMIN_PW,
+      ...(opts.headers || {})
+    }
+  }).then(r => r.json());
+}
+
+function generateKeys() {
+  const count = parseInt(document.getElementById('count').value) || 1;
+  const duration = parseInt(document.getElementById('duration').value) || 1;
+  const unit = document.getElementById('unit').value;
+  const notes = document.getElementById('notes').value;
+
+  let durationText = 'دائم';
+  if (unit !== 'forever') {
+    const names = {
+      'hours': 'ساعة', 'days': 'يوم', 'weeks': 'أسبوع',
+      'months': 'شهر', 'years': 'سنة'
+    };
+    durationText = duration + ' ' + names[unit];
+  }
+
+  api('/api/admin/licenses/generate', {
+    method: 'POST',
+    body: JSON.stringify({ count, duration, unit, notes })
+  }).then(data => {
+    if (data.ok) {
+      const html = '<div class="generated-box">' +
+        '<div class="title">✅ تم توليد ' + data.keys.length + ' مفتاح — المدة: ' + durationText + '</div>' +
+        '<div class="generated-keys">' +
+        data.keys.map(k =>
+          '<div class="gen-key">' +
+            '<span class="value">' + k + '</span>' +
+            '<button class="sm success" onclick="copyKey(\'' + k + '\')">نسخ</button>' +
+          '</div>'
+        ).join('') +
+        '</div>' +
+      '</div>';
+      document.getElementById('genResult').innerHTML = html;
+      loadKeys();
+      showToast('تم توليد ' + data.keys.length + ' مفتاح');
+    } else {
+      showToast('خطأ: ' + (data.error || 'unknown'), true);
+    }
+  });
+}
+
+function loadKeys() {
+  Promise.all([
+    api('/api/admin/licenses'),
+    api('/api/admin/users')
+  ]).then(([list, stats]) => {
+    cachedKeys = list.reverse();
+    userStats = stats;
+    renderStats();
+    renderKeys();
+  });
+}
+
+function renderStats() {
+  const total = cachedKeys.length;
+  const activated = cachedKeys.filter(l => l.deviceId && !l.revoked).length;
+  const revoked = cachedKeys.filter(l => l.revoked).length;
+  const totalUsers = userStats ? userStats.totalUsers : 0;
+
+  document.getElementById('stats').innerHTML =
+    '<div class="stat" style="--accent:#FF3B30">' +
+      '<div class="num">' + totalUsers + '</div>' +
+      '<div class="lbl">مستخدمين التطبيق</div>' +
+    '</div>' +
+    '<div class="stat" style="--accent:#34C759">' +
+      '<div class="num">' + activated + '</div>' +
+      '<div class="lbl">مفاتيح مفعّلة</div>' +
+    '</div>' +
+    '<div class="stat" style="--accent:#0A84FF">' +
+      '<div class="num">' + total + '</div>' +
+      '<div class="lbl">مجموع المفاتيح</div>' +
+    '</div>' +
+    '<div class="stat" style="--accent:#6C6C7A">' +
+      '<div class="num">' + revoked + '</div>' +
+      '<div class="lbl">ملغي</div>' +
+    '</div>';
+}
+
+function renderKeys() {
+  const search = (document.getElementById('searchInput').value || '').toLowerCase();
+  const filter = document.getElementById('filterStatus').value;
+
+  let list = cachedKeys.filter(l => {
+    if (filter === 'active' && (!l.deviceId || l.revoked)) return false;
+    if (filter === 'inactive' && (l.deviceId || l.revoked)) return false;
+    if (filter === 'revoked' && !l.revoked) return false;
+    if (filter === 'expired' && !(l.expires && Date.now() > l.expires)) return false;
+
+    if (search) {
+      const haystack = (l.key + ' ' + (l.deviceId || '') + ' ' + (l.notes || '')).toLowerCase();
+      if (!haystack.includes(search)) return false;
+    }
+    return true;
+  });
+
+  document.getElementById('keyCount').textContent = list.length;
+
+  const tbody = document.getElementById('keysBody');
+  const empty = document.getElementById('emptyMsg');
+
+  if (list.length === 0) {
+    tbody.innerHTML = '';
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+
+  tbody.innerHTML = list.map(l => {
+    const isExpired = l.expires && Date.now() > l.expires;
+    let badge;
+    if (l.revoked) badge = '<span class="badge revoked">ملغي</span>';
+    else if (isExpired) badge = '<span class="badge expired">منتهي</span>';
+    else if (l.deviceId) badge = '<span class="badge on">مفعّل</span>';
+    else badge = '<span class="badge off">غير مفعّل</span>';
+
+    const lastSeen = l.lastSeen ? timeAgo(l.lastSeen) : '-';
+    const expires = l.expires ? formatExpiry(l.expires) : '∞';
+
+    return '<tr>' +
+      '<td><span class="key" onclick="copyKey(\'' + l.key + '\')">' + l.key + '</span></td>' +
+      '<td>' + badge + '</td>' +
+      '<td>' + (l.deviceId ? '<span class="device" title="' + l.deviceId + '">' + l.deviceId + '</span>' : '-') + '</td>' +
+      '<td style="font-size:12px;color:#8E8E93">' + lastSeen + '</td>' +
+      '<td style="font-size:12px;color:#8E8E93">' + expires + '</td>' +
+      '<td style="font-size:12px;color:#6C6C7A">' + (l.notes || '-') + '</td>' +
+      '<td>' +
+        '<div class="actions">' +
+          (l.revoked
+            ? '<button class="sm success" onclick="unrevoke(\'' + l.key + '\')">إرجاع</button>'
+            : '<button class="sm warn" onclick="revoke(\'' + l.key + '\')">إلغاء</button>') +
+          '<button class="sm ghost" onclick="unbind(\'' + l.key + '\')">فك</button>' +
+          '<button class="sm danger" onclick="deleteKey(\'' + l.key + '\')">حذف</button>' +
+        '</div>' +
+      '</td>' +
+    '</tr>';
+  }).join('');
+}
+
+function revoke(key) {
+  if (!confirm('إلغاء مفتاح ' + key + '؟')) return;
+  api('/api/admin/licenses/revoke', { method:'POST', body:JSON.stringify({key}) })
+    .then(() => { loadKeys(); showToast('تم إلغاء المفتاح'); });
+}
+
+function unrevoke(key) {
+  api('/api/admin/licenses/unrevoke', { method:'POST', body:JSON.stringify({key}) })
+    .then(() => { loadKeys(); showToast('تم إرجاع المفتاح'); });
+}
+
+function unbind(key) {
+  if (!confirm('فك الربط — الجهاز الثاني يقدر يستخدمه؟')) return;
+  api('/api/admin/licenses/unbind', { method:'POST', body:JSON.stringify({key}) })
+    .then(() => { loadKeys(); showToast('تم فك الربط'); });
+}
+
+function deleteKey(key) {
+  if (!confirm('حذف المفتاح نهائياً؟')) return;
+  api('/api/admin/licenses/delete', { method:'POST', body:JSON.stringify({key}) })
+    .then(() => { loadKeys(); showToast('تم حذف المفتاح'); });
+}
+
+function copyKey(k) {
+  navigator.clipboard.writeText(k);
+  showToast('تم نسخ: ' + k);
+}
+
+function copyAllKeys() {
+  const keys = cachedKeys.map(l => l.key).join('\n');
+  navigator.clipboard.writeText(keys);
+  showToast('تم نسخ ' + cachedKeys.length + ' مفتاح');
+}
+
+function showToast(msg, isError) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (isError ? ' error' : '');
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 3000);
+}
+
+function timeAgo(ts) {
+  const diff = Date.now() - ts;
+  const sec = Math.floor(diff / 1000);
+  if (sec < 60) return 'الآن';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return 'منذ ' + min + ' دقيقة';
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return 'منذ ' + hr + ' ساعة';
+  const day = Math.floor(hr / 24);
+  if (day < 30) return 'منذ ' + day + ' يوم';
+  return new Date(ts).toLocaleDateString('ar-SA');
+}
+
+function formatExpiry(ts) {
+  const now = Date.now();
+  const diff = ts - now;
+  if (diff <= 0) return 'منتهي';
+
+  const sec = Math.floor(diff / 1000);
+  if (sec < 60) return 'بعد ' + sec + ' ثانية';
+
+  const min = Math.floor(sec / 60);
+  if (min < 60) return 'بعد ' + min + ' دقيقة';
+
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return 'بعد ' + hr + ' ساعة';
+
+  const day = Math.floor(hr / 24);
+  if (day < 30) return 'بعد ' + day + ' يوم';
+
+  const month = Math.floor(day / 30);
+  if (month < 12) return 'بعد ' + month + ' شهر';
+
+  const year = Math.floor(day / 365);
+  return 'بعد ' + year + ' سنة';
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const pw = document.getElementById('pwInput');
+  if (pw) pw.addEventListener('keydown', e => {
+    if (e.key === 'Enter') login();
+  });
+});
+</script>
+</body>
+</html>
