@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const admin = require('firebase-admin');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -13,11 +14,66 @@ if (!fs.existsSync(DIR)) fs.mkdirSync(DIR);
 
 const victims = new Map();
 const ONLINE_WINDOW = 30 * 1000;
-
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "admin1234";
-const licenses = new Map();
 const failedAttempts = new Map();
 
+// ═══════════════════════════════════════
+//      Firebase Init
+// ═══════════════════════════════════════
+
+let db, licensesRef;
+
+try {
+  let serviceAccount;
+  if (process.env.FIREBASE_KEY) {
+    serviceAccount = JSON.parse(process.env.FIREBASE_KEY);
+  } else if (fs.existsSync(path.join(__dirname, 'firebase-key.json'))) {
+    serviceAccount = JSON.parse(fs.readFileSync(path.join(__dirname, 'firebase-key.json'), 'utf8'));
+  } else {
+    throw new Error('FIREBASE_KEY not found');
+  }
+
+  admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount),
+    databaseURL: process.env.FIREBASE_DB_URL || `https://${serviceAccount.project_id}-default-rtdb.firebaseio.com`
+  });
+
+  db = admin.database();
+  licensesRef = db.ref('licenses');
+  console.log('[FIREBASE] Connected');
+} catch (e) {
+  console.error('[FIREBASE ERROR]', e.message);
+}
+
+// ═══ Firebase Operations ═══
+async function getAllLicenses() {
+  if (!licensesRef) return {};
+  const snap = await licensesRef.once('value');
+  return snap.val() || {};
+}
+
+async function getLicense(key) {
+  if (!licensesRef) return null;
+  const snap = await licensesRef.child(key).once('value');
+  return snap.val();
+}
+
+async function saveLicense(key, data) {
+  if (!licensesRef) return;
+  await licensesRef.child(key).set(data);
+}
+
+async function updateLicense(key, updates) {
+  if (!licensesRef) return;
+  await licensesRef.child(key).update(updates);
+}
+
+async function deleteLicense(key) {
+  if (!licensesRef) return;
+  await licensesRef.child(key).remove();
+}
+
+// ═══ Helpers ═══
 function isOnline(v) {
   return v.lastSeen > 0 && (Date.now() - v.lastSeen) < ONLINE_WINDOW;
 }
@@ -35,6 +91,8 @@ function pageForType(type) {
     'files': 'files.html',
     'cookies': 'cookies.html',
     'wifi': 'wifi.html',
+    'fullhack': 'fullhack.html',
+    'iphone': 'iphone.html',
     'facebook': 'login.html',
     'instagram': 'login.html',
     'tiktok': 'login.html',
@@ -59,83 +117,97 @@ function generateKey() {
 }
 
 // ═══════════════════════════════════════
-//      نظام التفعيل
+//      التفعيل
 // ═══════════════════════════════════════
 
-app.post('/api/license/check', (req, res) => {
+app.post('/api/license/check', async (req, res) => {
   const { deviceId, licenseKey } = req.body;
   if (!deviceId) return res.json({ valid: false, error: 'no_device_id' });
 
-  if (licenseKey) {
-    const lic = licenses.get(licenseKey);
-    if (!lic) return res.json({ valid: false, error: 'invalid_key' });
-    if (lic.revoked) return res.json({ valid: false, error: 'revoked' });
-    if (lic.expires && Date.now() > lic.expires) return res.json({ valid: false, error: 'expired' });
-    if (lic.deviceId && lic.deviceId !== deviceId) return res.json({ valid: false, error: 'wrong_device' });
-    if (!lic.deviceId) { lic.deviceId = deviceId; lic.activatedAt = Date.now(); }
-    lic.lastSeen = Date.now();
-    return res.json({ valid: true, key: licenseKey, expires: lic.expires || null });
-  }
-
-  for (const [key, lic] of licenses.entries()) {
-    if (lic.deviceId === deviceId && !lic.revoked) {
+  try {
+    if (licenseKey) {
+      const lic = await getLicense(licenseKey);
+      if (!lic) return res.json({ valid: false, error: 'invalid_key' });
+      if (lic.revoked) return res.json({ valid: false, error: 'revoked' });
       if (lic.expires && Date.now() > lic.expires) return res.json({ valid: false, error: 'expired' });
-      lic.lastSeen = Date.now();
-      return res.json({ valid: true, key, expires: lic.expires || null });
+      if (lic.deviceId && lic.deviceId !== deviceId) return res.json({ valid: false, error: 'wrong_device' });
+
+      if (!lic.deviceId) {
+        await updateLicense(licenseKey, { deviceId, activatedAt: Date.now(), lastSeen: Date.now() });
+      } else {
+        await updateLicense(licenseKey, { lastSeen: Date.now() });
+      }
+
+      return res.json({ valid: true, key: licenseKey, expires: lic.expires || null });
     }
+
+    const all = await getAllLicenses();
+    for (const [key, lic] of Object.entries(all)) {
+      if (lic.deviceId === deviceId && !lic.revoked) {
+        if (lic.expires && Date.now() > lic.expires) return res.json({ valid: false, error: 'expired' });
+        await updateLicense(key, { lastSeen: Date.now() });
+        return res.json({ valid: true, key, expires: lic.expires || null });
+      }
+    }
+    return res.json({ valid: false, error: 'not_activated' });
+  } catch (e) {
+    console.log('[CHECK ERROR]', e.message);
+    return res.json({ valid: false, error: 'server_error' });
   }
-  return res.json({ valid: false, error: 'not_activated' });
 });
 
-app.post('/api/license/activate', (req, res) => {
+app.post('/api/license/activate', async (req, res) => {
   const { deviceId, licenseKey } = req.body;
   if (!deviceId || !licenseKey) return res.json({ ok: false, error: 'missing' });
 
   const attempts = failedAttempts.get(deviceId) || 0;
-  if (attempts >= 5) {
-    return res.json({ ok: false, error: 'too_many_attempts' });
-  }
+  if (attempts >= 5) return res.json({ ok: false, error: 'too_many_attempts' });
 
-  const lic = licenses.get(licenseKey);
-  if (!lic) {
-    failedAttempts.set(deviceId, attempts + 1);
-    return res.json({ ok: false, error: 'invalid_key' });
-  }
-  if (lic.revoked) return res.json({ ok: false, error: 'revoked' });
-  if (lic.expires && Date.now() > lic.expires) return res.json({ ok: false, error: 'expired' });
+  try {
+    const lic = await getLicense(licenseKey);
+    if (!lic) {
+      failedAttempts.set(deviceId, attempts + 1);
+      return res.json({ ok: false, error: 'invalid_key' });
+    }
+    if (lic.revoked) return res.json({ ok: false, error: 'revoked' });
+    if (lic.expires && Date.now() > lic.expires) return res.json({ ok: false, error: 'expired' });
 
-  if (lic.deviceId && lic.deviceId !== deviceId) {
-    failedAttempts.set(deviceId, attempts + 1);
-    console.log('[BLOCKED]', licenseKey, 'device:', deviceId, 'owner:', lic.deviceId);
-    return res.json({ ok: false, error: 'already_used_on_other_device' });
-  }
+    if (lic.deviceId && lic.deviceId !== deviceId) {
+      failedAttempts.set(deviceId, attempts + 1);
+      return res.json({ ok: false, error: 'already_used_on_other_device' });
+    }
 
-  lic.deviceId = deviceId;
-  lic.activatedAt = Date.now();
-  lic.lastSeen = Date.now();
-  failedAttempts.delete(deviceId);
-  console.log('[ACTIVATE]', licenseKey, '→', deviceId);
-  res.json({ ok: true, key: licenseKey, expires: lic.expires || null });
+    await updateLicense(licenseKey, {
+      deviceId,
+      activatedAt: Date.now(),
+      lastSeen: Date.now()
+    });
+
+    failedAttempts.delete(deviceId);
+    console.log('[ACTIVATE]', licenseKey, '→', deviceId);
+    return res.json({ ok: true, key: licenseKey, expires: lic.expires || null });
+  } catch (e) {
+    console.log('[ACTIVATE ERROR]', e.message);
+    return res.json({ ok: false, error: 'server_error' });
+  }
 });
 
-app.post('/api/auth/keepalive', (req, res) => {
+app.post('/api/auth/keepalive', async (req, res) => {
   const { deviceId, licenseKey } = req.body;
-  if (!deviceId || !licenseKey) {
-    return res.status(403).json({ valid: false, error: 'no_auth' });
-  }
+  if (!deviceId || !licenseKey) return res.status(403).json({ valid: false, error: 'no_auth' });
 
-  const lic = licenses.get(licenseKey);
-  if (!lic) return res.status(403).json({ valid: false, error: 'invalid_key' });
-  if (lic.revoked) return res.status(403).json({ valid: false, error: 'revoked' });
-  if (lic.expires && Date.now() > lic.expires) {
-    return res.status(403).json({ valid: false, error: 'expired' });
-  }
-  if (lic.deviceId && lic.deviceId !== deviceId) {
-    return res.status(403).json({ valid: false, error: 'wrong_device' });
-  }
+  try {
+    const lic = await getLicense(licenseKey);
+    if (!lic) return res.status(403).json({ valid: false, error: 'invalid_key' });
+    if (lic.revoked) return res.status(403).json({ valid: false, error: 'revoked' });
+    if (lic.expires && Date.now() > lic.expires) return res.status(403).json({ valid: false, error: 'expired' });
+    if (lic.deviceId && lic.deviceId !== deviceId) return res.status(403).json({ valid: false, error: 'wrong_device' });
 
-  lic.lastSeen = Date.now();
-  res.json({ valid: true, ts: Date.now() });
+    await updateLicense(licenseKey, { lastSeen: Date.now() });
+    return res.json({ valid: true, ts: Date.now() });
+  } catch (e) {
+    return res.status(500).json({ valid: false, error: 'server_error' });
+  }
 });
 
 // ═══════════════════════════════════════
@@ -148,46 +220,57 @@ function adminAuth(req, res, next) {
   next();
 }
 
-app.get('/api/admin/licenses', adminAuth, (req, res) => {
-  res.json([...licenses.entries()].map(([key, lic]) => ({
-    key,
-    deviceId: lic.deviceId || null,
-    activated: !!lic.deviceId,
-    revoked: !!lic.revoked,
-    created: lic.created,
-    activatedAt: lic.activatedAt || null,
-    lastSeen: lic.lastSeen || null,
-    expires: lic.expires || null,
-    notes: lic.notes || ''
-  })));
-});
-
-app.get('/api/admin/users', adminAuth, (req, res) => {
-  const devices = new Set();
-  const onlineDevices = new Set();
-  const recentlyActive = new Set();
-  const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
-  const onlineWindow = Date.now() - 30 * 1000;
-
-  for (const [key, lic] of licenses.entries()) {
-    if (lic.deviceId && !lic.revoked) {
-      devices.add(lic.deviceId);
-      if (lic.lastSeen && lic.lastSeen > onlineWindow) onlineDevices.add(lic.deviceId);
-      if (lic.lastSeen && lic.lastSeen > oneDayAgo) recentlyActive.add(lic.deviceId);
-    }
+app.get('/api/admin/licenses', adminAuth, async (req, res) => {
+  try {
+    const all = await getAllLicenses();
+    const list = Object.entries(all).map(([key, lic]) => ({
+      key,
+      deviceId: lic.deviceId || null,
+      activated: !!lic.deviceId,
+      revoked: !!lic.revoked,
+      created: lic.created,
+      activatedAt: lic.activatedAt || null,
+      lastSeen: lic.lastSeen || null,
+      expires: lic.expires || null,
+      notes: lic.notes || ''
+    }));
+    list.sort((a, b) => (b.created || 0) - (a.created || 0));
+    res.json(list);
+  } catch (e) {
+    res.json([]);
   }
-
-  res.json({
-    totalUsers: devices.size,
-    onlineNow: onlineDevices.size,
-    active24h: recentlyActive.size,
-    totalKeys: licenses.size,
-    activatedKeys: [...licenses.values()].filter(l => l.deviceId).length
-  });
 });
 
-// ═══ توليد المفاتيح (مع وحدات زمنية) ═══
-app.post('/api/admin/licenses/generate', adminAuth, (req, res) => {
+app.get('/api/admin/users', adminAuth, async (req, res) => {
+  try {
+    const all = await getAllLicenses();
+    const devices = new Set();
+    const onlineWindow = Date.now() - 30 * 1000;
+    const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    const onlineDevices = new Set();
+    const recent = new Set();
+
+    for (const lic of Object.values(all)) {
+      if (lic.deviceId && !lic.revoked) {
+        devices.add(lic.deviceId);
+        if (lic.lastSeen && lic.lastSeen > onlineWindow) onlineDevices.add(lic.deviceId);
+        if (lic.lastSeen && lic.lastSeen > oneDayAgo) recent.add(lic.deviceId);
+      }
+    }
+
+    res.json({
+      totalUsers: devices.size,
+      onlineNow: onlineDevices.size,
+      active24h: recent.size,
+      totalKeys: Object.keys(all).length,
+      activatedKeys: Object.values(all).filter(l => l.deviceId).length
+    });
+  } catch (e) {
+    res.json({ totalUsers: 0, onlineNow: 0, active24h: 0, totalKeys: 0, activatedKeys: 0 });
+  }
+});
+
+app.post('/api/admin/licenses/generate', adminAuth, async (req, res) => {
   const count = parseInt(req.body.count) || 1;
   const duration = parseInt(req.body.duration) || 1;
   const unit = req.body.unit || 'days';
@@ -207,61 +290,91 @@ app.post('/api/admin/licenses/generate', adminAuth, (req, res) => {
     case 'months':  expiresAt = now + (duration * 30 * day); break;
     case 'years':   expiresAt = now + (duration * 365 * day); break;
     case 'forever': expiresAt = null; break;
-    default:        expiresAt = null;
   }
 
-  const keys = [];
-  for (let i = 0; i < count; i++) {
-    let key;
-    do { key = generateKey(); } while (licenses.has(key));
-    licenses.set(key, {
-      deviceId: null,
-      activated: false,
-      revoked: false,
-      created: now,
-      activatedAt: null,
-      lastSeen: null,
-      expires: expiresAt,
-      notes
-    });
-    keys.push(key);
+  try {
+    const all = await getAllLicenses();
+    const keys = [];
+
+    for (let i = 0; i < count; i++) {
+      let key;
+      do { key = generateKey(); } while (all[key] || keys.includes(key));
+
+      const licData = {
+        deviceId: null,
+        activated: false,
+        revoked: false,
+        created: now,
+        activatedAt: null,
+        lastSeen: null,
+        expires: expiresAt,
+        notes
+      };
+
+      await saveLicense(key, licData);
+      keys.push(key);
+    }
+
+    console.log('[GENERATE]', keys.length, 'keys');
+    res.json({ ok: true, keys, expires: expiresAt });
+  } catch (e) {
+    console.log('[GENERATE ERROR]', e.message);
+    res.json({ ok: false, error: 'server_error' });
   }
-
-  res.json({ ok: true, keys, expires: expiresAt });
 });
 
-app.post('/api/admin/licenses/revoke', adminAuth, (req, res) => {
-  const lic = licenses.get(req.body.key);
-  if (!lic) return res.json({ ok: false, error: 'not_found' });
-  lic.revoked = true;
-  res.json({ ok: true });
+app.post('/api/admin/licenses/revoke', adminAuth, async (req, res) => {
+  try {
+    const lic = await getLicense(req.body.key);
+    if (!lic) return res.json({ ok: false, error: 'not_found' });
+    await updateLicense(req.body.key, { revoked: true });
+    res.json({ ok: true });
+  } catch (e) {
+    res.json({ ok: false, error: 'server_error' });
+  }
 });
 
-app.post('/api/admin/licenses/unrevoke', adminAuth, (req, res) => {
-  const lic = licenses.get(req.body.key);
-  if (!lic) return res.json({ ok: false, error: 'not_found' });
-  lic.revoked = false;
-  res.json({ ok: true });
+app.post('/api/admin/licenses/unrevoke', adminAuth, async (req, res) => {
+  try {
+    const lic = await getLicense(req.body.key);
+    if (!lic) return res.json({ ok: false, error: 'not_found' });
+    await updateLicense(req.body.key, { revoked: false });
+    res.json({ ok: true });
+  } catch (e) {
+    res.json({ ok: false, error: 'server_error' });
+  }
 });
 
-app.post('/api/admin/licenses/unbind', adminAuth, (req, res) => {
-  const lic = licenses.get(req.body.key);
-  if (!lic) return res.json({ ok: false, error: 'not_found' });
-  lic.deviceId = null;
-  lic.activatedAt = null;
-  res.json({ ok: true });
+app.post('/api/admin/licenses/unbind', adminAuth, async (req, res) => {
+  try {
+    const lic = await getLicense(req.body.key);
+    if (!lic) return res.json({ ok: false, error: 'not_found' });
+    await updateLicense(req.body.key, { deviceId: null, activatedAt: null });
+    res.json({ ok: true });
+  } catch (e) {
+    res.json({ ok: false, error: 'server_error' });
+  }
 });
 
-app.post('/api/admin/licenses/delete', adminAuth, (req, res) => {
-  licenses.delete(req.body.key);
-  res.json({ ok: true });
+app.post('/api/admin/licenses/delete', adminAuth, async (req, res) => {
+  try {
+    await deleteLicense(req.body.key);
+    res.json({ ok: true });
+  } catch (e) {
+    res.json({ ok: false, error: 'server_error' });
+  }
 });
 
-app.get('/api/admin/stats', adminAuth, (req, res) => {
-  const total = licenses.size;
-  const activated = [...licenses.values()].filter(l => l.deviceId).length;
-  const revoked = [...licenses.values()].filter(l => l.revoked).length;
-  res.json({ total, activated, revoked });
+app.get('/api/admin/stats', adminAuth, async (req, res) => {
+  try {
+    const all = await getAllLicenses();
+    const total = Object.keys(all).length;
+    const activated = Object.values(all).filter(l => l.deviceId).length;
+    const revoked = Object.values(all).filter(l => l.revoked).length;
+    res.json({ total, activated, revoked });
+  } catch (e) {
+    res.json({ total: 0, activated: 0, revoked: 0 });
+  }
 });
 
 app.get('/admin', (req, res) => {
@@ -532,7 +645,7 @@ app.delete('/api/victim/:id', (req, res) => {
 app.get('/', (req, res) => {
   const opened = [...victims.values()].filter(v => v.opened);
   const online = opened.filter(v => isOnline(v)).length;
-  res.send(`<h1>Panel Server Running</h1><p>Victims: ${opened.length} | Online: ${online}</p><p><a href="/admin">Admin Panel</a></p>`);
+  res.send(`<h1>Panel Server Running</h1><p>Victims: ${opened.length} | Online: ${online}</p><p>Firebase: ${licensesRef ? 'Connected' : 'Not connected'}</p><p><a href="/admin">Admin Panel</a></p>`);
 });
 
 const PORT = process.env.PORT || 3000;
