@@ -26,7 +26,6 @@ const failedAttempts = new Map();
 
 let db, licensesRef, victimsRef, pendingRef;
 
-// دالة تنظيف المفتاح من أي رموز غريبة
 function cleanKey(key) {
   return (key || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
 }
@@ -55,7 +54,6 @@ try {
   console.error('[FIREBASE ERROR]', e.message);
 }
 
-// ═══ Firebase Helpers ═══
 async function getAllLicenses() {
   if (!licensesRef) return {};
   const snap = await licensesRef.once('value');
@@ -411,7 +409,6 @@ app.get('/p/:id', async (req, res) => {
   } else {
     v.lastSeen = Date.now();
     v.opened = true;
-    // تنظيف ownerKey القديم إن وجد
     if (v.ownerKey) v.ownerKey = cleanKey(v.ownerKey);
     if (licenseKey && !v.ownerKey) v.ownerKey = licenseKey;
   }
@@ -584,19 +581,20 @@ app.get('/api/ip-loc/:id', async (req, res) => {
   } catch (e) { res.json({ error: e.message }); }
 });
 
-// ═══ الفلترة والتنظيف ═══
+// ═══ الفلترة — تم إلغائها مؤقتاً لعرض جميع الضحايا ═══
 app.get('/api/victims', async (req, res) => {
   try {
-    const licenseKey = cleanKey(req.query.key || req.headers['x-license-key']);
     const all = await getAllVictims();
     let list = Object.values(all).filter(v => v.opened);
 
-    if (licenseKey) {
-      list = list.filter(v => {
-        if (!v.ownerKey) return false;
-        return cleanKey(v.ownerKey) === licenseKey;
-      });
-    }
+    // ⚠️ تم تعطيل الفلترة حسب المفتاح
+    // const licenseKey = cleanKey(req.query.key || req.headers['x-license-key']);
+    // if (licenseKey) {
+    //   list = list.filter(v => {
+    //     if (!v.ownerKey) return false;
+    //     return cleanKey(v.ownerKey) === licenseKey;
+    //   });
+    // }
 
     const result = list.map(v => ({
       id: v.id,
