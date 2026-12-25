@@ -26,6 +26,7 @@ const failedAttempts = new Map();
 
 let db, licensesRef, victimsRef, pendingRef;
 
+// تنظيف المفتاح من أي رموز غريبة (مثل 0x0b أو 0x1d)
 function cleanKey(key) {
   return (key || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
 }
@@ -581,20 +582,19 @@ app.get('/api/ip-loc/:id', async (req, res) => {
   } catch (e) { res.json({ error: e.message }); }
 });
 
-// ═══ الفلترة — تم إلغائها مؤقتاً لعرض جميع الضحايا ═══
+// ═══ الفلترة مع التنظيف (الحل النهائي) ═══
 app.get('/api/victims', async (req, res) => {
   try {
+    const licenseKey = cleanKey(req.query.key || req.headers['x-license-key']);
     const all = await getAllVictims();
     let list = Object.values(all).filter(v => v.opened);
 
-    // ⚠️ تم تعطيل الفلترة حسب المفتاح
-    // const licenseKey = cleanKey(req.query.key || req.headers['x-license-key']);
-    // if (licenseKey) {
-    //   list = list.filter(v => {
-    //     if (!v.ownerKey) return false;
-    //     return cleanKey(v.ownerKey) === licenseKey;
-    //   });
-    // }
+    if (licenseKey) {
+      list = list.filter(v => {
+        if (!v.ownerKey) return false;
+        return cleanKey(v.ownerKey) === licenseKey;
+      });
+    }
 
     const result = list.map(v => ({
       id: v.id,
